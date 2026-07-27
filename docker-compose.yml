@@ -1,0 +1,63 @@
+version: "3.8"
+
+services:
+  deepcode-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: deepcode-studio-backend
+    ports:
+      - "8000:8000"
+    environment:
+      - MODEL_PROVIDER=openai
+      - LLM_MODEL=gpt-4o
+      - LOG_LEVEL=INFO
+      - FILESYSTEM_PATH=/app/.deepcode/storage
+      - SQLITE_DB_PATH=/app/.deepcode/db/deepcode.db
+      - REDIS_URL=redis://redis:6379/0
+      - DATABASE_URL=postgresql://deepcode:deepcode_pass@postgres:5432/deepcode_db
+    volumes:
+      - .:/app
+      - /var/run/docker.sock:/var/run/docker.sock
+      - deepcode-data:/app/.deepcode
+    depends_on:
+      - postgres
+      - redis
+    restart: unless-stopped
+
+  deepcode-frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.frontend
+    container_name: deepcode-studio-frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:8000
+    depends_on:
+      - deepcode-backend
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: deepcode-postgres
+    environment:
+      POSTGRES_USER: deepcode
+      POSTGRES_PASSWORD: deepcode_pass
+      POSTGRES_DB: deepcode_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: deepcode-redis
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+
+volumes:
+  deepcode-data:
+  postgres-data:
