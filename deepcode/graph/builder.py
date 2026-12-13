@@ -9,7 +9,6 @@ try:
 except Exception:
     StateGraph = None
     END = "__end__"
-from deepcode.graph.state import DeepAgentState
 from deepcode.graph.planner import PlannerOrchestrator
 from deepcode.human_in_the_loop.approval import ApprovalManager
 from deepcode.logging.logger import logger

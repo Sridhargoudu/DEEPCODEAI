@@ -2,7 +2,6 @@
 CLI Interface for DeepCode AI using Typer and Rich formatting.
 """
 
-import sys
 import typer
 from rich.console import Console
 from rich.panel import Panel

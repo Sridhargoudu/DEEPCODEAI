@@ -5,7 +5,7 @@ configurable via environment variables or the OmniRoute ModelRouter settings API
 """
 
 import os
-from typing import Dict, Literal, Optional
+from typing import Literal, Optional
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from langchain_core.language_models.chat_models import BaseChatModel

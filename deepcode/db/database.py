@@ -3,7 +3,6 @@ SQLite metadata database manager for DeepCode AI.
 Handles storage and retrieval of tasks, step history, and approval audit trails.
 """
 
-import os
 import sqlite3
 from pathlib import Path
 from typing import List, Optional

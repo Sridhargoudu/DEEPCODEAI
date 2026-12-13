@@ -19,7 +19,7 @@ from deepcode.graph.planner import PlannerOrchestrator
 from deepcode.db.database import DatabaseManager
 from deepcode.sandbox.manager import DockerSandboxManager
 from deepcode.mcp.client import MCPServerClient
-from deepcode.tools.git_tools import git_status, git_diff, git_commit, git_checkout, git_branch
+from deepcode.tools.git_tools import git_status, git_diff, git_commit, git_checkout
 from deepcode.config import get_settings, build_router_settings
 from deepcode.router import ModelRouter, RouterSettings, RoutingStrategy, RouteMetrics
 from deepcode.router.providers import PROVIDER_MODELS, PROVIDER_LABELS, DEFAULT_MODELS
