@@ -1,22 +1,26 @@
-import React from 'react';
+import React, { useState } from 'react';
 import Editor, { DiffEditor } from '@monaco-editor/react';
 import { X, Save, Check, Ban } from 'lucide-react';
-import { useIDEStore } from '../../store/ideStore';
+import { useIDEStore, API_BASE } from '../../store/ideStore';
 
 export const MonacoEditor: React.FC = () => {
   const { openTabs, activeTabPath, setActiveTab, closeTab, updateTabContent, activeDiff, setActiveDiff } = useIDEStore();
+  const [savedNotice, setSavedNotice] = useState(false);
 
   const activeTab = openTabs.find((t) => t.path === activeTabPath);
 
   const handleSave = async () => {
     if (!activeTab) return;
     try {
-      await fetch('http://localhost:8000/api/workspace/file', {
+      const res = await fetch(`${API_BASE}/api/workspace/file`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: activeTab.path, content: activeTab.content }),
       });
-      alert(`Saved '${activeTab.title}'`);
+      if (res.ok) {
+        setSavedNotice(true);
+        setTimeout(() => setSavedNotice(false), 1800);
+      }
     } catch (e) {
       console.error('Save failed:', e);
     }
@@ -25,7 +29,7 @@ export const MonacoEditor: React.FC = () => {
   const handleAcceptDiff = async () => {
     if (!activeDiff) return;
     try {
-      await fetch('http://localhost:8000/api/workspace/file', {
+      await fetch(`${API_BASE}/api/workspace/file`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: activeDiff.newPath, content: activeDiff.newContent }),
@@ -140,8 +144,8 @@ export const MonacoEditor: React.FC = () => {
               onClick={handleSave}
               className="absolute top-3 right-5 bg-panel hover:bg-border text-textPrimary px-2.5 py-1 rounded border border-border flex items-center space-x-1 text-xs shadow"
             >
-              <Save className="w-3 h-3" />
-              <span>Save</span>
+              {savedNotice ? <Check className="w-3 h-3 text-emerald-400" /> : <Save className="w-3 h-3" />}
+              <span>{savedNotice ? 'Saved' : 'Save'}</span>
             </button>
           </>
         ) : (

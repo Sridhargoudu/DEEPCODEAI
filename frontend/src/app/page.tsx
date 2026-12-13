@@ -13,16 +13,18 @@ import { SettingsPanel } from '../components/IDE/SettingsPanel';
 import { GitPanel } from '../components/IDE/GitPanel';
 import { GlobalSearchPanel } from '../components/IDE/GlobalSearchPanel';
 import { ExtensionsPanel } from '../components/IDE/ExtensionsPanel';
+import { SkillsPanel } from '../components/IDE/SkillsPanel';
 import { HumanApprovalModal } from '../components/IDE/HumanApprovalModal';
 import { EditorPanel } from '../components/IDE/EditorPanel';
 import { useIDEStore } from '../store/ideStore';
 
 export default function IDEPage() {
-  const { activeView, fetchWorkspaceInfo, fetchSettings } = useIDEStore();
+  const { activeView, fetchWorkspaceInfo, fetchSettings, fetchSkills } = useIDEStore();
 
   useEffect(() => {
     fetchWorkspaceInfo();
     fetchSettings();
+    fetchSkills();
   }, []);
 
   return (
@@ -36,9 +38,10 @@ export default function IDEPage() {
         <Sidebar />
 
         {/* Dynamic Sidebar View */}
-        {activeView === 'explorer' && <FileExplorer />}
+        {(activeView === 'explorer' || activeView === 'chat') && <FileExplorer />}
         {activeView === 'search' && <GlobalSearchPanel />}
         {activeView === 'git' && <GitPanel />}
+        {activeView === 'skills' && <SkillsPanel />}
         {activeView === 'dashboard' && <AgentDashboard />}
         {activeView === 'graph' && <WorkflowGraph />}
         {activeView === 'extensions' && <ExtensionsPanel />}

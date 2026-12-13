@@ -1,5 +1,5 @@
 import React from 'react';
-import { Files, Search, GitBranch, Bot, Activity, GitFork, Boxes, Settings } from 'lucide-react';
+import { Files, Search, GitBranch, BookOpen, Bot, Activity, GitFork, Boxes, Settings } from 'lucide-react';
 import { useIDEStore } from '../../store/ideStore';
 
 export const Sidebar: React.FC = () => {
@@ -9,6 +9,7 @@ export const Sidebar: React.FC = () => {
     { id: 'explorer', label: 'Explorer', icon: Files },
     { id: 'search', label: 'Search', icon: Search },
     { id: 'git', label: 'Source Control', icon: GitBranch },
+    { id: 'skills', label: 'Skills', icon: BookOpen },
     { id: 'chat', label: 'AI Composer', icon: Bot },
     { id: 'dashboard', label: 'Telemetry', icon: Activity },
     { id: 'graph', label: 'Workflow', icon: GitFork },

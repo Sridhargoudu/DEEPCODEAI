@@ -77,6 +77,24 @@ MODEL_CATALOG: Dict[str, ModelSpec] = {
     ),
 
     # ── Google Gemini ────────────────────────────────────────────────────────
+    "gemini-3.8-flash": ModelSpec(
+        name="gemini-3.8-flash", provider="google",
+        cost_per_1m_input=0.15, cost_per_1m_output=0.60,
+        quality_score=9.3, avg_latency_ms=550,
+        context_window=1_000_000, supports_tools=True, supports_vision=True, supports_streaming=True,
+    ),
+    "gemini-2.5-pro": ModelSpec(
+        name="gemini-2.5-pro", provider="google",
+        cost_per_1m_input=1.25, cost_per_1m_output=10.00,
+        quality_score=9.5, avg_latency_ms=1500,
+        context_window=1_000_000, supports_tools=True, supports_vision=True, supports_streaming=True,
+    ),
+    "gemini-2.5-flash": ModelSpec(
+        name="gemini-2.5-flash", provider="google",
+        cost_per_1m_input=0.15, cost_per_1m_output=0.60,
+        quality_score=8.7, avg_latency_ms=600,
+        context_window=1_000_000, supports_tools=True, supports_vision=True, supports_streaming=True,
+    ),
     "gemini-1.5-pro": ModelSpec(
         name="gemini-1.5-pro", provider="google",
         cost_per_1m_input=1.25, cost_per_1m_output=5.00,
@@ -181,16 +199,16 @@ MODEL_CATALOG: Dict[str, ModelSpec] = {
 
 # Default model chosen when no explicit model is specified per provider
 DEFAULT_MODELS: Dict[str, str] = {
+    "google":     "gemini-3.8-flash",
     "openai":     "gpt-4o",
     "anthropic":  "claude-3-5-sonnet-20241022",
-    "google":     "gemini-1.5-pro",
     "deepseek":   "deepseek-chat",
     "groq":       "llama-3.1-70b-versatile",
     "ollama":     "llama3",
 }
 
 # Ordered failover chain – providers tried left-to-right on errors
-FAILOVER_CHAIN: List[str] = ["openai", "anthropic", "groq", "google", "deepseek", "ollama"]
+FAILOVER_CHAIN: List[str] = ["google", "openai", "anthropic", "groq", "deepseek", "ollama"]
 
 # Human-readable provider labels for the UI
 PROVIDER_LABELS: Dict[str, str] = {
@@ -206,7 +224,7 @@ PROVIDER_LABELS: Dict[str, str] = {
 PROVIDER_MODELS: Dict[str, List[str]] = {
     "openai":    ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-3.5-turbo"],
     "anthropic": ["claude-3-5-sonnet-20241022", "claude-3-opus-20240229", "claude-3-haiku-20240307"],
-    "google":    ["gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash"],
+    "google":    ["gemini-3.8-flash", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-pro"],
     "deepseek":  ["deepseek-chat", "deepseek-coder", "deepseek-reasoner"],
     "groq":      ["llama-3.3-70b-versatile", "llama-3.1-70b-versatile", "mixtral-8x7b-32768", "gemma2-9b-it"],
     "ollama":    ["llama3", "mistral", "codellama", "phi3", "deepseek-coder-v2"],

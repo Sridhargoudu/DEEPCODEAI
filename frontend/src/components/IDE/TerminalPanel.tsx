@@ -72,15 +72,15 @@ export const TerminalPanel: React.FC = () => {
         </div>
 
         {/* Quick Command Action Chips */}
-        <div className="flex items-center space-x-1.5">
+        <div className="flex items-center space-x-1.5 overflow-x-auto">
           {quickCommands.map((qc) => (
             <button
               key={qc.label}
               onClick={() => handleSend(qc.cmd)}
               disabled={executing}
-              className="bg-panel/60 hover:bg-indigo-500/20 text-textSecondary hover:text-indigo-300 px-2 py-0.5 rounded border border-border text-[10px] font-mono flex items-center space-x-1 transition"
+              className="bg-panel/60 hover:bg-indigo-500/20 text-textSecondary hover:text-indigo-300 px-2 py-0.5 rounded border border-border text-[10px] font-mono flex items-center space-x-1 whitespace-nowrap shrink-0 transition"
             >
-              <Play className="w-2.5 h-2.5 text-accent" />
+              <Play className="w-2.5 h-2.5 text-accent shrink-0" />
               <span>{qc.label}</span>
             </button>
           ))}

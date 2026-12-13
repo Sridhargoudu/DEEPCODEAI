@@ -5,15 +5,15 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     curl \
-    docker.io \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml .
 COPY README.md .
+COPY AGENTS.md .
+COPY skills/ skills/
 COPY deepcode/ deepcode/
 
 RUN pip install --no-cache-dir .
-RUN pip install --no-cache-dir fastapi uvicorn[standard] pytest httpx
 
 EXPOSE 8000
 

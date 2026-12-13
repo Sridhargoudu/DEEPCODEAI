@@ -25,7 +25,7 @@ export const HumanApprovalModal: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 select-none">
+    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
       <div className="bg-surface border border-warning/50 rounded-xl p-5 max-w-md w-full shadow-2xl space-y-4">
         <div className="flex items-center space-x-3 text-warning">
           <ShieldAlert className="w-6 h-6 animate-pulse" />

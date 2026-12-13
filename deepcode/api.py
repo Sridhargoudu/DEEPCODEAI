@@ -4,6 +4,7 @@ Exposes workspace file operations, local machine project opening, smart folder r
 """
 
 import os
+import re
 import shutil
 import asyncio
 import json
@@ -11,6 +12,7 @@ import time
 from typing import Dict, Any, List, Optional
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Query, Header
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from deepcode.graph.planner import PlannerOrchestrator
@@ -21,6 +23,7 @@ from deepcode.tools.git_tools import git_status, git_diff, git_commit, git_check
 from deepcode.config import get_settings, build_router_settings
 from deepcode.router import ModelRouter, RouterSettings, RoutingStrategy, RouteMetrics
 from deepcode.router.providers import PROVIDER_MODELS, PROVIDER_LABELS, DEFAULT_MODELS
+from deepcode.skills import list_skills, get_skill
 import deepcode.agents.base as _agent_base
 
 app = FastAPI(
@@ -47,8 +50,28 @@ planner_orchestrator = PlannerOrchestrator()
 sandbox_manager = DockerSandboxManager(workspace_path=active_workspace_path)
 mcp_client = MCPServerClient()
 
-# Connected WebSocket Clients
+# Connected WebSocket Clients & Main Event Loop Reference
 active_websockets: List[WebSocket] = []
+_main_event_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _schedule_ws_broadcast(event_type: str, data: Dict[str, Any]) -> None:
+    """Thread-safe helper to schedule a WebSocket broadcast from worker threads."""
+    loop = _main_event_loop
+    if loop and loop.is_running():
+        asyncio.run_coroutine_threadsafe(broadcast_ws(event_type, data), loop)
+        return
+    try:
+        running_loop = asyncio.get_running_loop()
+        asyncio.ensure_future(broadcast_ws(event_type, data), loop=running_loop)
+    except RuntimeError:
+        pass
+
+
+# Wire HITL approval requests directly to WebSocket clients so the IDE modal opens in real time
+planner_orchestrator.approval.on_approval_requested = lambda payload: _schedule_ws_broadcast(
+    "approval:requested", payload
+)
 
 # ---------------------------------------------------------------------------
 # OmniRoute ModelRouter – initialise from env/settings on startup
@@ -63,13 +86,8 @@ async def _metric_ws_broadcast(metrics: RouteMetrics) -> None:
 
 
 def _sync_metric_callback(metrics: RouteMetrics) -> None:
-    """Sync wrapper that schedules the async broadcast on the running event loop."""
-    try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            asyncio.ensure_future(_metric_ws_broadcast(metrics))
-    except RuntimeError:
-        pass  # No event loop available (e.g. during tests)
+    """Sync wrapper that schedules the async broadcast thread-safely."""
+    _schedule_ws_broadcast("router:metric", metrics.as_ws_payload())
 
 
 # Register metric callback so every agent LLM call is broadcast to the IDE
@@ -85,19 +103,50 @@ telemetry_state: Dict[str, Any] = {
     "tool_latencies": {"pytest": 0.0, "ast_search": 0.0, "git_diff": 0.0, "linter": 0.0}
 }
 
-# In-memory User Runtime Settings
+# Persistent BYOK Settings File (survives Docker container restarts via deepcode-data volume)
+_SETTINGS_FILE = os.path.join(".deepcode", "config", "settings.json")
+
+
+def _load_persisted_settings() -> Dict[str, Any]:
+    try:
+        if os.path.exists(_SETTINGS_FILE):
+            with open(_SETTINGS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_persisted_settings(data: Dict[str, Any]) -> None:
+    try:
+        os.makedirs(os.path.dirname(_SETTINGS_FILE), exist_ok=True)
+        with open(_SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except Exception:
+        pass
+
+
+# In-memory User Runtime Settings (seeded from env/Settings + persisted settings.json)
+_startup_settings = get_settings()
+_persisted = _load_persisted_settings()
 user_settings_cache: Dict[str, Any] = {
-    "model_provider": "openai",
-    "llm_model": "gpt-4o",
-    "routing_strategy": "failover",
-    "omniroute_api_key": "",
-    "openai_api_key": "",
-    "anthropic_api_key": "",
-    "google_api_key": "",
-    "deepseek_api_key": "",
-    "groq_api_key": "",
-    "ollama_base_url": "http://localhost:11434",
-    "agent_overrides": {},
+    "model_provider": _persisted.get("model_provider") or _startup_settings.model_provider,
+    "llm_model": _persisted.get("llm_model") or _startup_settings.llm_model,
+    "routing_strategy": _persisted.get("routing_strategy") or _startup_settings.routing_strategy,
+    "omniroute_api_key": _persisted.get("omniroute_api_key") or _startup_settings.omniroute_api_key or "",
+    "openai_api_key": _persisted.get("openai_api_key") or _startup_settings.openai_api_key or "",
+    "anthropic_api_key": _persisted.get("anthropic_api_key") or _startup_settings.anthropic_api_key or "",
+    "google_api_key": (
+        _persisted.get("google_api_key")
+        or _startup_settings.google_api_key
+        or _startup_settings.gemini_api_key
+        or os.getenv("GEMINI_API_KEY", "")
+    ),
+    "deepseek_api_key": _persisted.get("deepseek_api_key") or _startup_settings.deepseek_api_key or "",
+    "groq_api_key": _persisted.get("groq_api_key") or _startup_settings.groq_api_key or "",
+    "ollama_base_url": _persisted.get("ollama_base_url") or _startup_settings.ollama_base_url,
+    "agent_overrides": _persisted.get("agent_overrides") or {},
 }
 
 async def broadcast_ws(event_type: str, data: Dict[str, Any]):
@@ -132,11 +181,24 @@ class FileRenameRequest(BaseModel):
 
 class TaskLaunchRequest(BaseModel):
     user_request: str
+    skill_id: Optional[str] = None
     provider: Optional[str] = None
     model_name: Optional[str] = None
     openai_api_key: Optional[str] = None
     anthropic_api_key: Optional[str] = None
     google_api_key: Optional[str] = None
+
+
+class ChatMessageInput(BaseModel):
+    role: str  # "user" or "assistant"
+    content: str
+
+
+class AgentChatRequest(BaseModel):
+    message: str
+    history: List[ChatMessageInput] = []
+    provider: Optional[str] = None
+    model_name: Optional[str] = None
 
 class ApprovalDecisionRequest(BaseModel):
     approval_id: str
@@ -175,27 +237,70 @@ class GlobalReplaceRequest(BaseModel):
 
 # --- OPEN LOCAL MACHINE PROJECT ENDPOINT WITH SMART DEEP RESOLUTION ---
 
+# Directories never shown in the IDE project browser or recent projects
+_IGNORED_SYS_DIRS = {
+    "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libx32",
+    "lost+found", "media", "mnt", "opt", "proc", "root", "run",
+    "sbin", "srv", "sys", "tmp", "usr", "var",
+    "node_modules", "$RECYCLE.BIN", "AppData", "Application Data",
+    "__pycache__", "venv", ".venv", ".next",
+}
+
+
+def _host_home_root() -> str:
+    """Return the mounted host home directory when running in Docker, else OS user home."""
+    mounted = os.getenv("HOST_HOME_MOUNT", "").strip()
+    if mounted and os.path.isdir(mounted):
+        return os.path.abspath(mounted)
+    return os.path.expanduser("~")
+
+
+def _translate_host_path(input_clean: str) -> Optional[str]:
+    """Translate a Windows path like C:/Users/<user>/Downloads/proj to /host_home/Downloads/proj inside Docker."""
+    mounted = os.getenv("HOST_HOME_MOUNT", "").strip()
+    if not mounted or not os.path.isdir(mounted):
+        return None
+    norm = input_clean.replace("\\", "/")
+    # Match C:/Users/<username>/<rest>
+    import re
+    m = re.match(r"^[A-Za-z]:/Users/[^/]+(?:/(.*))?$", norm, flags=re.IGNORECASE)
+    if m:
+        rest = m.group(1) or ""
+        candidate = os.path.normpath(os.path.join(mounted, rest)) if rest else mounted
+        if os.path.isdir(candidate):
+            return os.path.abspath(candidate)
+    return None
+
+
 def _resolve_project_directory(input_path: str) -> Optional[str]:
-    """Smart directory resolver searching exact, relative, Desktop, user home, and deep subdirectories."""
+    """Smart directory resolver supporting Docker host mount, Windows paths, Desktop, Downloads, and Documents."""
     input_clean = input_path.strip().strip('"').strip("'").replace("\\", "/")
+    if not input_clean:
+        return None
+
+    # 1. Translate Windows host path when running in Docker
+    translated = _translate_host_path(input_clean)
+    if translated:
+        return translated
+
+    # 2. Check exact path as provided
     input_norm = os.path.normpath(input_clean)
-    
-    # 1. Check exact path as provided
     abs_exact = os.path.abspath(input_norm)
     if os.path.exists(abs_exact) and os.path.isdir(abs_exact):
         return abs_exact
 
-    user_home = os.path.expanduser("~")
+    home_root = _host_home_root()
 
-    # 2. Check direct candidates in user home and subdirectories
+    # 3. Check direct candidates under host home (or OS home)
     candidates = [
-        os.path.join(user_home, input_clean),
+        os.path.join(home_root, input_clean),
+        os.path.join(home_root, "Desktop", input_clean),
+        os.path.join(home_root, "OneDrive", "Desktop", input_clean),
+        os.path.join(home_root, "Downloads", input_clean),
+        os.path.join(home_root, "Documents", input_clean),
+        os.path.join(home_root, "Projects", input_clean),
         os.path.join(active_workspace_path, input_clean),
         os.path.join(os.path.dirname(active_workspace_path), input_clean),
-        os.path.join(user_home, "Desktop", input_clean),
-        os.path.join(user_home, "OneDrive", "Desktop", input_clean),
-        os.path.join(user_home, "Documents", input_clean),
-        os.path.join(user_home, "Downloads", input_clean),
     ]
 
     for cand in candidates:
@@ -203,17 +308,20 @@ def _resolve_project_directory(input_path: str) -> Optional[str]:
         if os.path.exists(cand_norm) and os.path.isdir(cand_norm):
             return os.path.abspath(cand_norm)
 
-    # 3. Dynamic deep walk across user home for matching target folder names
-    target_part = input_clean.split("/")[-1].lower()
-    for root, dirs, _ in os.walk(user_home):
-        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ["node_modules", "AppData", "Application Data", "$RECYCLE.BIN"]]
+    # 4. Shallow walk inside host home for matching folder names (depth <= 3)
+    target_part = input_clean.rstrip("/").split("/")[-1].lower()
+    for root, dirs, _ in os.walk(home_root):
+        dirs[:] = [
+            d for d in dirs
+            if not d.startswith(".") and d not in _IGNORED_SYS_DIRS
+        ]
         for d in dirs:
             if d.lower() == target_part:
                 candidate_full = os.path.join(root, d)
-                if input_clean in candidate_full.replace("\\", "/").lower() or candidate_full.replace("\\", "/").lower().endswith(input_clean.lower()):
+                if candidate_full.replace("\\", "/").lower().endswith(input_clean.rstrip("/").lower()):
                     return os.path.abspath(candidate_full)
-        if root.count(os.sep) - user_home.count(os.sep) > 3:
-            del dirs[:]  # limit depth to 4 levels for speed
+        if root.count(os.sep) - home_root.count(os.sep) >= 3:
+            del dirs[:]
 
     return None
 
@@ -253,17 +361,21 @@ def get_workspace_info():
 
 @app.get("/api/workspace/dirs")
 def list_local_directories(path: Optional[str] = None):
-    """Return list of subdirectories for interactive VS Code-style directory browser."""
-    user_home = os.path.expanduser("~")
-    target_dir = os.path.abspath(path or user_home)
-    
+    """Return list of subdirectories for the IDE directory browser, defaulting to host home."""
+    home_root = _host_home_root()
+    if path:
+        translated = _translate_host_path(path)
+        target_dir = translated or os.path.abspath(path)
+    else:
+        target_dir = home_root
+
     if not os.path.exists(target_dir) or not os.path.isdir(target_dir):
-        target_dir = user_home
+        target_dir = home_root
 
     subdirs = []
     try:
-        for entry in sorted(os.listdir(target_dir)):
-            if entry.startswith(".") or entry in ["node_modules", "$RECYCLE.BIN", "AppData", "Application Data"]:
+        for entry in sorted(os.listdir(target_dir), key=lambda s: s.lower()):
+            if entry.startswith(".") or entry in _IGNORED_SYS_DIRS:
                 continue
             full = os.path.join(target_dir, entry)
             if os.path.isdir(full):
@@ -275,33 +387,40 @@ def list_local_directories(path: Optional[str] = None):
     except PermissionError:
         pass
 
+    # Prevent navigating above the mounted host root when browsing host_home
     parent_dir = os.path.dirname(target_dir)
+    if target_dir == home_root or parent_dir == target_dir:
+        parent_out = None
+    else:
+        parent_out = parent_dir.replace("\\", "/")
+
     return {
         "current_path": target_dir.replace("\\", "/"),
-        "parent_path": parent_dir.replace("\\", "/") if parent_dir != target_dir else None,
+        "parent_path": parent_out,
+        "home_path": home_root.replace("\\", "/"),
         "directories": subdirs
     }
 
 @app.get("/api/workspace/recent")
 def get_recent_local_projects():
-    """Scan and return detected local projects on User Home, Desktop, and Documents."""
-    user_home = os.path.expanduser("~")
+    """Scan and return detected local projects under host Desktop, Downloads, Documents, and Projects."""
+    home_root = _host_home_root()
     search_dirs = [
-        user_home,
-        os.path.join(user_home, "Desktop"),
-        os.path.join(user_home, "OneDrive", "Desktop"),
-        os.path.join(user_home, "Documents"),
-        os.path.dirname(active_workspace_path)
+        os.path.join(home_root, "Desktop"),
+        os.path.join(home_root, "OneDrive", "Desktop"),
+        os.path.join(home_root, "Downloads"),
+        os.path.join(home_root, "Documents"),
+        os.path.join(home_root, "Projects"),
     ]
-    
+
     detected = []
     seen = set()
-    
+
     for base in search_dirs:
         if os.path.exists(base) and os.path.isdir(base):
             try:
-                for entry in os.listdir(base):
-                    if entry.startswith(".") or entry in ["node_modules", "$RECYCLE.BIN", "AppData", "Application Data"]:
+                for entry in sorted(os.listdir(base), key=lambda s: s.lower()):
+                    if entry.startswith(".") or entry in _IGNORED_SYS_DIRS:
                         continue
                     full = os.path.join(base, entry)
                     if os.path.isdir(full) and full not in seen:
@@ -309,22 +428,27 @@ def get_recent_local_projects():
                         detected.append({
                             "name": entry,
                             "path": full.replace("\\", "/"),
-                            "parent": base.replace("\\", "/")
+                            "parent": os.path.basename(base),
                         })
             except PermissionError:
                 pass
-                
-    return {"projects": detected[:20]}
+
+    return {"projects": detected[:18]}
 
 
 # --- SETTINGS ENDPOINTS ---
 
 @app.get("/api/settings")
 def get_user_settings():
-    """Retrieve active user API keys, provider configuration, and routing settings."""
+    """Retrieve active provider configuration and key presence flags (never leaks raw secrets)."""
     return {
         "settings": {
-            **user_settings_cache,
+            "model_provider": user_settings_cache["model_provider"],
+            "llm_model": user_settings_cache["llm_model"],
+            "routing_strategy": user_settings_cache["routing_strategy"],
+            "ollama_base_url": user_settings_cache["ollama_base_url"],
+            "agent_overrides": user_settings_cache["agent_overrides"],
+            "omniroute_api_key_set": bool(user_settings_cache["omniroute_api_key"]),
             "openai_api_key_set": bool(user_settings_cache["openai_api_key"]),
             "anthropic_api_key_set": bool(user_settings_cache["anthropic_api_key"]),
             "google_api_key_set": bool(user_settings_cache["google_api_key"]),
@@ -354,6 +478,7 @@ def update_user_settings(req: SettingsUpdateRequest):
     if req.google_api_key is not None:
         user_settings_cache["google_api_key"] = req.google_api_key
         os.environ["GOOGLE_API_KEY"] = req.google_api_key
+        os.environ["GEMINI_API_KEY"] = req.google_api_key
     if req.deepseek_api_key is not None:
         user_settings_cache["deepseek_api_key"] = req.deepseek_api_key
         os.environ["DEEPSEEK_API_KEY"] = req.deepseek_api_key
@@ -365,7 +490,8 @@ def update_user_settings(req: SettingsUpdateRequest):
     if req.agent_overrides is not None:
         user_settings_cache["agent_overrides"] = req.agent_overrides
 
-    # Sync changes to the live ModelRouter singleton
+    # Persist to disk so BYOK settings survive restarts, then sync ModelRouter
+    _save_persisted_settings(user_settings_cache)
     _sync_router_from_cache()
     return {"status": "SUCCESS", "settings": get_user_settings()["settings"]}
 
@@ -384,23 +510,28 @@ def _sync_router_from_cache() -> None:
             )
 
     try:
-        strategy = RoutingStrategy(cache.get("routing_strategy", "failover"))
+        strategy = RoutingStrategy(cache.get("routing_strategy", "fixed"))
     except ValueError:
-        strategy = RoutingStrategy.FAILOVER
+        strategy = RoutingStrategy.FIXED
 
     new_settings = RouterSettings(
         routing_strategy=strategy,
-        default_provider=cache.get("model_provider", "openai"),
-        default_model=cache.get("llm_model", "gpt-4o"),
+        failover_enabled=(strategy != RoutingStrategy.FIXED),
+        default_provider=cache.get("model_provider", "google"),
+        default_model=cache.get("llm_model", "gemini-3.8-flash"),
         openai_api_key=cache.get("openai_api_key") or omni or None,
         anthropic_api_key=cache.get("anthropic_api_key") or omni or None,
-        google_api_key=cache.get("google_api_key") or omni or None,
+        google_api_key=cache.get("google_api_key") or os.getenv("GEMINI_API_KEY") or omni or None,
         deepseek_api_key=cache.get("deepseek_api_key") or omni or None,
         groq_api_key=cache.get("groq_api_key") or omni or None,
         ollama_base_url=cache.get("ollama_base_url", "http://localhost:11434"),
         agent_overrides=parsed_overrides,
     )
     _router.update_settings(new_settings)
+
+
+# Ensure persisted BYOK settings are pushed into ModelRouter immediately on startup
+_sync_router_from_cache()
 
 
 # ---------------------------------------------------------------------------
@@ -589,6 +720,32 @@ def delete_workspace_item(path: str = Query(...)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.get("/api/workspace/search")
+def global_search(query: str = Query(..., min_length=1), max_results: int = 100):
+    """Search text across files in the active workspace."""
+    matches: List[Dict[str, Any]] = []
+    q_lower = query.lower()
+    for root, dirs, files in os.walk(active_workspace_path):
+        dirs[:] = [d for d in dirs if d not in [".git", ".venv", "venv", "node_modules", ".next", "__pycache__"]]
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            rel_path = os.path.relpath(fpath, active_workspace_path).replace("\\", "/")
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                    for line_no, line in enumerate(f, start=1):
+                        if q_lower in line.lower():
+                            matches.append({
+                                "file": rel_path,
+                                "line": line_no,
+                                "content": line.strip()[:200],
+                            })
+                            if len(matches) >= max_results:
+                                return {"query": query, "count": len(matches), "matches": matches}
+            except Exception:
+                continue
+    return {"query": query, "count": len(matches), "matches": matches}
+
+
 @app.post("/api/workspace/search/replace")
 def global_search_and_replace(req: GlobalReplaceRequest):
     """Perform multi-file search and replace across workspace."""
@@ -636,7 +793,185 @@ def checkout_git_branch(req: GitCheckoutRequest):
     return {"result": out}
 
 
+# --- SKILLS ENDPOINTS ---
+
+@app.get("/api/skills")
+def api_list_skills():
+    """Return all available Markdown skill playbooks from skills/*.md."""
+    return {"skills": [s.dict() for s in list_skills()]}
+
+
+@app.get("/api/skills/{skill_id}")
+def api_get_skill(skill_id: str):
+    """Return full details and markdown content for a single skill playbook."""
+    skill = get_skill(skill_id)
+    if not skill:
+        raise HTTPException(status_code=404, detail=f"Skill '{skill_id}' not found.")
+    return {"skill": skill.dict()}
+
+
 # --- AGENT & TASK REST ENDPOINTS ---
+
+def _expand_file_mentions(text: str, workspace_path: str, max_chars_per_file: int = 8000) -> tuple[str, List[str]]:
+    """Resolve @path/to/file mentions inside a chat or agent prompt against the active workspace."""
+    mentions = re.findall(r"@([A-Za-z0-9_./\\-]+)", text)
+    attached: List[str] = []
+    blocks: List[str] = []
+    seen = set()
+
+    for rel in mentions:
+        clean_rel = rel.replace("\\", "/").lstrip("/")
+        if clean_rel in seen or len(clean_rel) < 2:
+            continue
+        seen.add(clean_rel)
+        candidate = os.path.normpath(os.path.join(workspace_path, clean_rel))
+        if not candidate.startswith(os.path.abspath(workspace_path)):
+            continue
+        if os.path.isfile(candidate):
+            try:
+                with open(candidate, "r", encoding="utf-8", errors="replace") as f:
+                    snippet = f.read(max_chars_per_file)
+                attached.append(clean_rel)
+                blocks.append(f"### File: `{clean_rel}`\n```\n{snippet}\n```")
+            except Exception:
+                continue
+
+    if not blocks:
+        return text, []
+    return f"{text}\n\n--- Referenced Workspace Files ---\n" + "\n\n".join(blocks), attached
+
+
+@app.get("/api/workspace/git/file-diff")
+def get_file_diff(path: str = Query(...)):
+    """Return HEAD content and current working-tree content for Monaco DiffEditor."""
+    import subprocess
+    clean_rel = path.strip().replace("\\", "/").lstrip("/")
+    target = os.path.normpath(os.path.join(active_workspace_path, clean_rel))
+    if not os.path.exists(target):
+        raise HTTPException(status_code=404, detail=f"File not found: {clean_rel}")
+
+    with open(target, "r", encoding="utf-8", errors="replace") as f:
+        new_content = f.read()
+
+    old_content = ""
+    try:
+        res = subprocess.run(
+            ["git", "show", f"HEAD:{clean_rel}"],
+            cwd=active_workspace_path,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode == 0:
+            old_content = res.stdout
+    except Exception:
+        pass
+
+    return {"path": clean_rel, "old_content": old_content, "new_content": new_content}
+
+
+@app.post("/api/agents/chat/stream")
+async def stream_agent_chat(req: AgentChatRequest):
+    """Stream conversational LLM replies token-by-token via Server-Sent Events (SSE)."""
+    global _main_event_loop
+    _main_event_loop = asyncio.get_running_loop()
+
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+    from deepcode.router import RouterRequest
+
+    _sync_router_from_cache()
+    provider = req.provider or user_settings_cache["model_provider"]
+    model_name = req.model_name or user_settings_cache["llm_model"]
+
+    enriched_message, attached_files = _expand_file_mentions(req.message, active_workspace_path)
+    system_msg = (
+        f"You are DeepCode AI, a fast and helpful software engineering assistant inside DeepCode Studio. "
+        f"Active workspace: {active_workspace_path}. "
+        f"Keep conversational replies concise, clear, and direct."
+    )
+    messages: List[Any] = [SystemMessage(content=system_msg)]
+    for h in req.history[-10:]:
+        messages.append(AIMessage(content=h.content) if h.role == "assistant" else HumanMessage(content=h.content))
+    messages.append(HumanMessage(content=enriched_message))
+
+    request = RouterRequest(
+        messages=messages,
+        agent_name="ChatAssistant",
+        preferred_provider=provider,
+        preferred_model=model_name,
+        bind_tools=False,
+    )
+
+    async def event_gen():
+        t0 = time.time()
+        yield f"data: {json.dumps({'type': 'meta', 'provider': provider, 'model': model_name, 'attached_files': attached_files})}\n\n"
+        try:
+            async for chunk in _router.astream(request):
+                if chunk:
+                    yield f"data: {json.dumps({'type': 'token', 'text': chunk})}\n\n"
+            elapsed_ms = round((time.time() - t0) * 1000, 1)
+            yield f"data: {json.dumps({'type': 'done', 'latency_ms': elapsed_ms})}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)})}\n\n"
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
+@app.post("/api/agents/chat")
+async def direct_agent_chat(req: AgentChatRequest):
+    """
+    Fast conversational chat endpoint: single direct LLM call with zero multi-agent swarm overhead.
+    Ideal for greetings, Q&A, code explanations, and quick guidance.
+    """
+    global _main_event_loop
+    _main_event_loop = asyncio.get_running_loop()
+
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+    from deepcode.router import RouterRequest
+
+    _sync_router_from_cache()
+    provider = req.provider or user_settings_cache["model_provider"]
+    model_name = req.model_name or user_settings_cache["llm_model"]
+
+    system_msg = (
+        f"You are DeepCode AI, a fast and helpful software engineering assistant inside DeepCode Studio. "
+        f"Active workspace: {active_workspace_path}. "
+        f"Keep conversational replies concise, clear, and direct. "
+        f"If the user wants you to run repository analysis, fix bugs, scan security, run tests, review code, "
+        f"or update docs autonomously, let them know they can switch to Agent mode or use a skill command "
+        f"like /analyze, /fix, /security, /test, /review, /docs."
+    )
+
+    enriched_message, _ = _expand_file_mentions(req.message, active_workspace_path)
+    messages: List[Any] = [SystemMessage(content=system_msg)]
+    for h in req.history[-10:]:
+        if h.role == "assistant":
+            messages.append(AIMessage(content=h.content))
+        else:
+            messages.append(HumanMessage(content=h.content))
+    messages.append(HumanMessage(content=enriched_message))
+
+    try:
+        t0 = time.time()
+        request = RouterRequest(
+            messages=messages,
+            agent_name="ChatAssistant",
+            preferred_provider=provider,
+            preferred_model=model_name,
+            bind_tools=False,
+        )
+        response = await asyncio.to_thread(_router.route, request)
+        elapsed_ms = round((time.time() - t0) * 1000, 1)
+        return {
+            "reply": response.content,
+            "provider": response.metrics.provider,
+            "model": response.metrics.model,
+            "latency_ms": elapsed_ms,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.post("/api/agents/task")
 async def launch_agent_task(
@@ -648,6 +983,9 @@ async def launch_agent_task(
     x_model_name: Optional[str] = Header(None)
 ):
     """Launch autonomous agent task using configured or header-provided user API keys."""
+    global _main_event_loop
+    _main_event_loop = asyncio.get_running_loop()
+
     openai_key = req.openai_api_key or x_openai_api_key or user_settings_cache["openai_api_key"]
     anthropic_key = req.anthropic_api_key or x_anthropic_api_key or user_settings_cache["anthropic_api_key"]
     google_key = req.google_api_key or x_google_api_key or user_settings_cache["google_api_key"]
@@ -671,35 +1009,52 @@ async def launch_agent_task(
 
     _sync_router_from_cache()
 
-    task_id, todo_mgr = planner_orchestrator.plan_task(req.user_request)
+    enriched_request, attached_files = _expand_file_mentions(req.user_request, active_workspace_path)
+    task_id, todo_mgr = planner_orchestrator.plan_task(req.user_request, skill_id=req.skill_id)
 
     # Broadcast task start to WebSocket clients
     await broadcast_ws("task:created", {
         "task_id": task_id,
         "user_request": req.user_request,
+        "skill_id": req.skill_id,
+        "attached_files": attached_files,
         "provider": provider,
         "model": model_name,
         "routing_strategy": user_settings_cache["routing_strategy"],
         "todo": [i.dict() for i in todo_mgr.items]
     })
 
-    # Run execution asynchronously
-    asyncio.create_task(run_agent_task_async(task_id, req.user_request))
+    # Run execution asynchronously off the main event loop
+    asyncio.create_task(run_agent_task_async(task_id, enriched_request, todo_mgr, req.skill_id))
     return {
         "task_id": task_id,
         "status": "LAUNCHED",
+        "skill_id": req.skill_id,
         "provider": provider,
         "model": model_name,
         "routing_strategy": user_settings_cache["routing_strategy"],
         "todo": [i.dict() for i in todo_mgr.items]
     }
 
-async def run_agent_task_async(task_id: str, user_request: str):
-    """Background task orchestrating subagents and streaming status + router metrics via WebSockets."""
+async def run_agent_task_async(
+    task_id: str,
+    user_request: str,
+    todo_mgr: Any = None,
+    skill_id: Optional[str] = None,
+):
+    """Background task running subagents in a worker thread while streaming real-time events."""
     try:
         t0 = time.time()
-        await broadcast_ws("agent:log", {"task_id": task_id, "message": f"Planner starting task `{task_id}`..."})
-        result = planner_orchestrator.execute_plan(task_id, user_request)
+        await broadcast_ws("agent:log", {"task_id": task_id, "agent": "PlannerOrchestrator", "message": f"Planner starting task `{task_id}`..."})
+        result = await asyncio.to_thread(
+            planner_orchestrator.execute_plan,
+            task_id,
+            user_request,
+            todo_mgr,
+            skill_id,
+            active_workspace_path,
+            _schedule_ws_broadcast,
+        )
         elapsed = round(time.time() - t0, 2)
 
         # Broadcast aggregated router metrics alongside task completion
@@ -734,6 +1089,12 @@ def get_task_detail(task_id: str):
     steps = db_manager.get_task_steps(task_id)
     return {"task": task.dict(), "steps": [s.dict() for s in steps]}
 
+@app.get("/api/agents/approvals/pending")
+def list_pending_approvals():
+    """Return currently awaiting HITL approval requests."""
+    return {"approvals": planner_orchestrator.approval.list_pending_approvals()}
+
+
 @app.post("/api/agents/approval")
 async def submit_human_approval(req: ApprovalDecisionRequest):
     """Process human approval decision for restricted agent operations."""
@@ -765,10 +1126,67 @@ def execute_in_sandbox(req: SandboxExecuteRequest):
         telemetry_state["tool_latencies"]["pytest"] = elapsed
     return res
 
+class MCPServerRegisterRequest(BaseModel):
+    server_id: str
+    name: Optional[str] = None
+    transport: str = "http"
+    url: str = ""
+    command: str = ""
+    args: List[str] = []
+    env: Dict[str, str] = {}
+    tools: List[str] = []
+    description: str = ""
+
+
+class MCPToolExecuteRequest(BaseModel):
+    tool_name: str
+    arguments: Dict[str, Any] = {}
+
+
 @app.get("/api/mcp/servers")
 def list_mcp_servers():
     """List registered Model Context Protocol servers and available tools."""
     return {"servers": mcp_client.list_servers()}
+
+
+@app.post("/api/mcp/servers")
+def register_mcp_server(req: MCPServerRegisterRequest):
+    """Register or update a persistent MCP server (HTTP/SSE or stdio)."""
+    try:
+        server = mcp_client.register_server(
+            server_id=req.server_id,
+            name=req.name,
+            transport=req.transport,
+            url=req.url,
+            command=req.command,
+            args=req.args,
+            env=req.env,
+            tools=req.tools,
+            description=req.description,
+        )
+        return {"status": "SUCCESS", "server": server}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.delete("/api/mcp/servers/{server_id}")
+def delete_mcp_server(server_id: str):
+    """Remove a registered MCP server."""
+    if not mcp_client.remove_server(server_id):
+        raise HTTPException(status_code=404, detail=f"MCP server '{server_id}' not found.")
+    return {"status": "SUCCESS", "server_id": server_id}
+
+
+@app.post("/api/mcp/servers/{server_id}/tools")
+def discover_mcp_tools(server_id: str):
+    """Query a configured MCP server via JSON-RPC tools/list."""
+    return mcp_client.list_tools(server_id)
+
+
+@app.post("/api/mcp/servers/{server_id}/execute")
+def execute_mcp_tool(server_id: str, req: MCPToolExecuteRequest):
+    """Execute a tool on a configured MCP server via JSON-RPC tools/call."""
+    return mcp_client.execute_tool(server_id, req.tool_name, req.arguments)
 
 
 # --- WEBSOCKET REALTIME STREAM ---

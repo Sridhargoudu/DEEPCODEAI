@@ -1,7 +1,24 @@
-﻿import { create } from 'zustand';
+import { create } from 'zustand';
+
+export const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+export const WS_URL = API_BASE.replace(/^http/, 'ws') + '/ws/ide';
 
 export type Provider = 'openai' | 'anthropic' | 'google' | 'deepseek' | 'groq' | 'ollama';
 export type RoutingStrategy = 'fixed' | 'cost_optimized' | 'latency_optimized' | 'quality_optimized' | 'round_robin' | 'failover';
+
+export interface SkillDefinition {
+  id: string;
+  title: string;
+  purpose: string;
+  command: string;
+  primary_agent: string;
+  default_prompt: string;
+  workflow_steps: string[];
+  content: string;
+  file_path: string;
+}
+
+export type AgentRunStatus = 'IDLE' | 'RUNNING' | 'COMPLETED' | 'FAILED';
 
 export interface FileNode {
   name: string;
@@ -34,6 +51,11 @@ export interface AgentLog {
   agent: string;
   message: string;
   type: 'info' | 'warning' | 'error' | 'success';
+  status?: string;
+  stepId?: string;
+  model?: string;
+  latencyMs?: number;
+  toolResults?: { tool: string; output: string }[];
 }
 
 export interface ApprovalRequest {
@@ -86,8 +108,17 @@ export interface RouterMetricsSummary {
 }
 
 interface IDEState {
-  activeView: 'explorer' | 'search' | 'git' | 'chat' | 'dashboard' | 'graph' | 'extensions' | 'settings';
+  activeView: 'explorer' | 'search' | 'git' | 'skills' | 'chat' | 'dashboard' | 'graph' | 'extensions' | 'settings';
   setActiveView: (view: IDEState['activeView']) => void;
+
+  // Skills Playbooks (from skills/*.md)
+  skills: SkillDefinition[];
+  fetchSkills: () => Promise<void>;
+
+  // Live Subagent Execution Status (driven by WebSocket events)
+  activeAgentStatus: Record<string, AgentRunStatus>;
+  setAgentStatus: (agentName: string, status: AgentRunStatus) => void;
+  resetAgentStatuses: () => void;
 
   // Local Machine Active Project Path
   activeWorkspacePath: string;
@@ -121,6 +152,7 @@ interface IDEState {
   setGroqApiKey: (key: string) => void;
   setOllamaBaseUrl: (url: string) => void;
   setAgentModelOverride: (agentName: string, override: AgentModelOverride | null) => void;
+  replaceAgentModelOverrides: (overrides: Record<string, AgentModelOverride>) => void;
   fetchSettings: () => Promise<void>;
 
   // â”€â”€ OmniRoute Telemetry â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -185,7 +217,29 @@ export const useIDEStore = create<IDEState>((set, get) => ({
   activeView: 'explorer',
   setActiveView: (view) => set({ activeView: view }),
 
-  activeWorkspacePath: 'C:/Users/sridh/OneDrive/Desktop/Deep code ai',
+  skills: [],
+  fetchSkills: async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/skills`);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.skills)) {
+          set({ skills: data.skills });
+        }
+      }
+    } catch (e) {
+      console.error('Failed to fetch skills:', e);
+    }
+  },
+
+  activeAgentStatus: {},
+  setAgentStatus: (agentName, status) =>
+    set((state) => ({
+      activeAgentStatus: { ...state.activeAgentStatus, [agentName]: status },
+    })),
+  resetAgentStatuses: () => set({ activeAgentStatus: {} }),
+
+  activeWorkspacePath: '',
   setActiveWorkspacePath: (path) => set({ activeWorkspacePath: path, currentTerminalCwd: path }),
 
   resetWorkspace: (newPath, tree) =>
@@ -196,9 +250,15 @@ export const useIDEStore = create<IDEState>((set, get) => ({
       openTabs: [],
       activeTabPath: null,
       activeDiff: null,
+      // Clear stale session/agent state when switching projects
+      agentLogs: [],
+      todoItems: [],
+      currentTaskId: null,
+      activeAgentStatus: {},
+      pendingApproval: null,
       terminalLogs: [
-        `[Switched local workspace to: '${newPath}']`,
-        `[Terminal ready at '${newPath}']`,
+        `[Switched workspace to: ${newPath}]`,
+        `[Terminal ready]`,
       ],
     }),
 
@@ -224,10 +284,10 @@ export const useIDEStore = create<IDEState>((set, get) => ({
     }
   },
 
-  // â”€â”€ OmniRoute ModelRouter state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-  selectedProvider: 'openai',
-  selectedModel: 'gpt-4o',
-  routingStrategy: 'failover',
+  // ── Provider & ModelRouter state (Google Gemini default) ──────────────────
+  selectedProvider: 'google',
+  selectedModel: 'gemini-3.8-flash',
+  routingStrategy: 'fixed',
   omniRouteApiKey: '',
   openaiApiKey: '',
   anthropicApiKey: '',
@@ -259,6 +319,8 @@ export const useIDEStore = create<IDEState>((set, get) => ({
       return { agentModelOverrides: next };
     }),
 
+  replaceAgentModelOverrides: (overrides) => set({ agentModelOverrides: { ...overrides } }),
+
   fetchSettings: async () => {
     try {
       const [settingsRes, routerRes] = await Promise.all([
@@ -270,9 +332,9 @@ export const useIDEStore = create<IDEState>((set, get) => ({
         if (data.settings) {
           const s = data.settings;
           set({
-            selectedProvider: s.model_provider || 'openai',
-            selectedModel: s.llm_model || 'gpt-4o',
-            routingStrategy: s.routing_strategy || 'failover',
+            selectedProvider: s.model_provider || 'google',
+            selectedModel: s.llm_model || 'gemini-3.8-flash',
+            routingStrategy: s.routing_strategy || 'fixed',
             ollamaBaseUrl: s.ollama_base_url || 'http://localhost:11434',
           });
         }
@@ -368,7 +430,7 @@ export const useIDEStore = create<IDEState>((set, get) => ({
       openTabs: state.openTabs.map((t) => (t.path === path ? { ...t, content, isDirty: true } : t)),
     })),
 
-  currentTerminalCwd: 'C:/Users/sridh/OneDrive/Desktop/Deep code ai',
+  currentTerminalCwd: '',
   setCurrentTerminalCwd: (cwd) => set({ currentTerminalCwd: cwd }),
 
   terminalLogs: [

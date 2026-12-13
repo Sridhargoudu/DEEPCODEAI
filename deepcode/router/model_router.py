@@ -51,6 +51,21 @@ from deepcode.router.schemas import (
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _extract_text_content(content: Any) -> str:
+    """Normalize LangChain AIMessage.content (str or list of content blocks) to plain text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and "text" in item:
+                parts.append(str(item["text"]))
+        return "\n".join(parts) if parts else str(content)
+    return str(content)
+
+
 def _extract_usage(response: Any) -> Tuple[int, int]:
     """Extract (prompt_tokens, completion_tokens) from a LangChain AIMessage."""
     usage = getattr(response, "usage_metadata", None)
@@ -181,10 +196,10 @@ class ModelRouter:
 
         prompt_tokens, completion_tokens = _extract_usage(response_obj)
         cost = estimate_cost(actual_model, prompt_tokens, completion_tokens)
-        content = (
+        content = _extract_text_content(
             response_obj.content
             if hasattr(response_obj, "content")
-            else str(response_obj)
+            else response_obj
         )
 
         metrics = RouteMetrics(
@@ -269,7 +284,7 @@ class ModelRouter:
 
         try:
             async for chunk in llm.astream(request.messages):
-                text = chunk.content if hasattr(chunk, "content") else str(chunk)
+                text = _extract_text_content(chunk.content if hasattr(chunk, "content") else chunk)
                 content_chunks.append(text)
                 yield text
 
@@ -452,17 +467,18 @@ class ModelRouter:
             )
 
         elif provider == "google":
-            try:
-                from langchain_google_genai import ChatGoogleGenerativeAI
-                llm = ChatGoogleGenerativeAI(
-                    model=model,
-                    temperature=temperature,
-                    google_api_key=s.google_api_key or "mock-google-key",
+            from langchain_google_genai import ChatGoogleGenerativeAI
+            import os
+            api_key = s.google_api_key or os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+            if not api_key:
+                raise ValueError(
+                    "Missing Google Gemini API key. Set GOOGLE_API_KEY or GEMINI_API_KEY in .env or IDE Settings."
                 )
-            except ImportError:
-                logger.log_failure("ModelRouter", "langchain-google-genai not installed; falling back to OpenAI")
-                from langchain_openai import ChatOpenAI
-                llm = ChatOpenAI(model="gpt-4o-mini", temperature=temperature, api_key=s.openai_api_key or "mock-key")
+            llm = ChatGoogleGenerativeAI(
+                model=model,
+                temperature=temperature,
+                google_api_key=api_key,
+            )
 
         elif provider == "deepseek":
             from langchain_openai import ChatOpenAI
@@ -521,9 +537,9 @@ class ModelRouter:
         """
         s = self._settings
 
-        # Build ordered list: primary first, then failover chain
+        # Build ordered list: primary first, then failover chain (skipped in FIXED strategy)
         candidates: List[Tuple[str, str]] = [(primary_provider, primary_model)]
-        if s.failover_enabled:
+        if s.failover_enabled and s.routing_strategy != RoutingStrategy.FIXED:
             for fp in FAILOVER_CHAIN:
                 if fp != primary_provider and self._has_key(fp):
                     candidates.append((fp, DEFAULT_MODELS.get(fp, "")))
@@ -551,10 +567,26 @@ class ModelRouter:
 
                 except Exception as exc:
                     last_error = exc
+                    err_str = str(exc)
                     logger.log_failure(
                         "ModelRouter",
-                        f"Attempt {attempt}/{max_retries} failed for {provider}/{model}: {exc}",
+                        f"Attempt {attempt}/{max_retries} failed for {provider}/{model}: {err_str}",
                     )
+                    # Fail fast on non-retryable errors (quota exhausted, auth, invalid/deprecated model)
+                    non_retryable = any(
+                        token in err_str.upper()
+                        for token in (
+                            "RESOURCE_EXHAUSTED",
+                            "QUOTA EXCEEDED",
+                            "PERMISSION_DENIED",
+                            "UNAUTHENTICATED",
+                            "API_KEY_INVALID",
+                            "INVALID_API_KEY",
+                            "NOT_FOUND",
+                        )
+                    )
+                    if non_retryable:
+                        break
                     if attempt < max_retries:
                         delay = s.retry_delay_base_seconds * (2 ** (attempt - 1))
                         time.sleep(delay)

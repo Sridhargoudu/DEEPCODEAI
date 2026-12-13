@@ -61,14 +61,14 @@ class RouterSettings(BaseModel):
     """Runtime-mutable configuration for the ModelRouter singleton."""
 
     # Routing behaviour
-    routing_strategy: RoutingStrategy = RoutingStrategy.FAILOVER
+    routing_strategy: RoutingStrategy = RoutingStrategy.FIXED
     max_retries: int = Field(default=3, ge=1, le=10)
     retry_delay_base_seconds: float = Field(default=0.5, ge=0.0)
-    failover_enabled: bool = True
+    failover_enabled: bool = False
 
-    # Default provider / model
-    default_provider: str = "openai"
-    default_model: str = "gpt-4o"
+    # Default provider / model (Google Gemini Pro)
+    default_provider: str = "google"
+    default_model: str = "gemini-3.8-flash"
     model_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
 
     # API keys (never logged)

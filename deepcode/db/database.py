@@ -105,6 +105,17 @@ class DatabaseManager:
                 return TaskRecord(**dict(row))
         return None
 
+    def list_tasks(self, limit: int = 50) -> List[TaskRecord]:
+        """Return recent task records ordered by creation time descending."""
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            )
+            rows = cursor.fetchall()
+            return [TaskRecord(**dict(row)) for row in rows]
+
     def log_step(self, step: StepRecord) -> StepRecord:
         """Insert a new subagent step record."""
         with self.get_connection() as conn:

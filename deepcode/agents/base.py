@@ -8,7 +8,7 @@ every agent invocation.
 
 from typing import Any, Callable, Dict, List, Optional
 
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
 
 from deepcode.logging.logger import logger
@@ -22,7 +22,7 @@ def set_metric_callback(callback: Callable[[RouteMetrics], None]) -> None:
     """Register a process-wide callback invoked after every agent LLM call."""
     global _metric_callback
     _metric_callback = callback
-    # Also wire into the ModelRouter so streaming calls are captured too.
+    # Wire into ModelRouter once so metrics are never double-counted.
     ModelRouter.get_instance().set_metric_callback(callback)
 
 
@@ -32,7 +32,8 @@ class BaseSubagent:
     a system prompt, and invocation node logic.
 
     Every call to ``run()`` is routed through the ModelRouter singleton which
-    applies routing strategy, failover, and telemetry automatically.
+    applies routing strategy, failover, and telemetry automatically, and executes
+    a bounded tool-calling ReAct loop so tool outputs are fed back to the LLM.
     """
 
     def __init__(
@@ -42,6 +43,7 @@ class BaseSubagent:
         tools: List[BaseTool],
         preferred_provider: Optional[str] = None,
         preferred_model: Optional[str] = None,
+        max_iterations: int = 5,
     ) -> None:
         self.name = name
         self.system_prompt = system_prompt
@@ -49,6 +51,7 @@ class BaseSubagent:
         self.tool_map: Dict[str, BaseTool] = {t.name: t for t in tools}
         self.preferred_provider = preferred_provider
         self.preferred_model = preferred_model
+        self.max_iterations = max_iterations
         self._router: ModelRouter = ModelRouter.get_instance()
 
     # ------------------------------------------------------------------
@@ -65,7 +68,8 @@ class BaseSubagent:
 
         The request is forwarded to ModelRouter which selects the best provider
         based on routing strategy, agent overrides, and key availability, then
-        applies retries and failover as needed.
+        applies retries and failover as needed. When the LLM emits tool calls,
+        results are fed back as ToolMessages up to ``max_iterations`` turns.
         """
         logger.log_decision(self.name, f"Executing subagent task: {prompt[:80]}...")
 
@@ -74,56 +78,77 @@ class BaseSubagent:
             messages.extend(history)
         messages.append(HumanMessage(content=prompt))
 
+        tool_results: List[Dict[str, Any]] = []
+        output_content = ""
+        last_metrics: Optional[RouteMetrics] = None
+
         try:
-            request = RouterRequest(
-                messages=messages,
-                agent_name=self.name,
-                preferred_provider=self.preferred_provider,
-                preferred_model=self.preferred_model,
-                bind_tools=bool(self.tools),
-            )
-            # Attach tool list so the router can bind them when building the LLM
-            request._tool_list = self.tools  # type: ignore[attr-defined]
+            for iteration in range(max(1, self.max_iterations)):
+                request = RouterRequest(
+                    messages=messages,
+                    agent_name=self.name,
+                    preferred_provider=self.preferred_provider,
+                    preferred_model=self.preferred_model,
+                    bind_tools=bool(self.tools),
+                )
+                # Attach tool list so the router can bind them when building the LLM
+                request._tool_list = self.tools  # type: ignore[attr-defined]
 
-            raw_response, metrics = self._router.route_raw(request)
+                raw_response, metrics = self._router.route_raw(request)
+                last_metrics = metrics
+                messages.append(raw_response)
 
-            output_content = (
-                str(raw_response.content)
-                if hasattr(raw_response, "content")
-                else str(raw_response)
-            )
+                raw_content = (
+                    raw_response.content
+                    if hasattr(raw_response, "content")
+                    else raw_response
+                )
+                if isinstance(raw_content, list):
+                    output_content = "\n".join(
+                        str(item["text"]) if isinstance(item, dict) and "text" in item else str(item)
+                        for item in raw_content
+                        if not isinstance(item, dict) or "text" in item
+                    )
+                else:
+                    output_content = str(raw_content)
 
-            # Execute any tool calls the LLM produced
-            tool_calls = getattr(raw_response, "tool_calls", []) or []
-            tool_results: List[Dict[str, Any]] = []
-            for call in tool_calls:
-                tname = call.get("name")
-                args = call.get("args", {})
-                if tname in self.tool_map:
-                    logger.log_tool_call(tname, args, agent=self.name)
-                    res = self.tool_map[tname].invoke(args)
-                    tool_results.append({"tool": tname, "output": str(res)})
+                tool_calls = getattr(raw_response, "tool_calls", []) or []
+                if not tool_calls:
+                    break
 
-            # Broadcast metrics if a callback is registered
-            if _metric_callback:
-                try:
-                    _metric_callback(metrics)
-                except Exception:
-                    pass
+                # Execute each requested tool call and append ToolMessage for next turn
+                for call in tool_calls:
+                    tname = call.get("name")
+                    args = call.get("args", {})
+                    call_id = call.get("id") or f"{self.name}_{iteration}_{tname}"
+                    if tname in self.tool_map:
+                        logger.log_tool_call(tname, args, agent=self.name)
+                        try:
+                            res = self.tool_map[tname].invoke(args)
+                            res_text = str(res)
+                        except Exception as tool_ex:
+                            res_text = f"Tool error ({tname}): {tool_ex}"
+                        tool_results.append({"tool": tname, "output": res_text})
+                        messages.append(ToolMessage(content=res_text, tool_call_id=call_id))
+                    else:
+                        err_text = f"Unknown tool requested: {tname}"
+                        tool_results.append({"tool": tname or "unknown", "output": err_text})
+                        messages.append(ToolMessage(content=err_text, tool_call_id=call_id))
 
-            logger.log_decision(
-                self.name,
-                f"Completed via {metrics.provider}/{metrics.model} "
-                f"({metrics.total_tokens} tokens, {metrics.latency_ms:.0f}ms, "
-                f"${metrics.estimated_cost_usd:.6f})",
-            )
+            if last_metrics is not None:
+                logger.log_decision(
+                    self.name,
+                    f"Completed via {last_metrics.provider}/{last_metrics.model} "
+                    f"({last_metrics.total_tokens} tokens, {last_metrics.latency_ms:.0f}ms, "
+                    f"${last_metrics.estimated_cost_usd:.6f})",
+                )
 
             return {
                 "agent_name": self.name,
                 "content": output_content,
                 "tool_results": tool_results,
                 "status": "SUCCESS",
-                "metrics": metrics.as_ws_payload(),
+                "metrics": last_metrics.as_ws_payload() if last_metrics else {},
             }
 
         except Exception as ex:
@@ -131,8 +156,8 @@ class BaseSubagent:
             return {
                 "agent_name": self.name,
                 "content": f"Error executing subagent '{self.name}': {str(ex)}",
-                "tool_results": [],
+                "tool_results": tool_results,
                 "status": "FAILED",
-                "metrics": {},
+                "metrics": last_metrics.as_ws_payload() if last_metrics else {},
             }
 

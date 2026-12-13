@@ -58,3 +58,13 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(99, 102, 241, 0.5);
 }
+
+/* Dark theme overrides for React Flow Controls */
+.react-flow__controls-button {
+  background: #161b22 !important;
+  border-bottom: 1px solid #30363d !important;
+  fill: #c9d1d9 !important;
+}
+.react-flow__controls-button:hover {
+  background: #21262d !important;
+}
